@@ -1,0 +1,115 @@
+name: Update feed validation
+
+# Validates the mobile update feeds (nokiatis-muc-updates) on every change.
+# No secrets needed. Fails the PR/push when:
+#   - update.json or beta.json is not valid JSON
+#   - a required field is missing or malformed
+#   - beta.json is identical to update.json (the beta channel must be
+#     distinct — see BETA-AND-MIRROR.md; beta is removed, so any beta.json
+#     that reappears must at least point at a genuinely different build)
+#   - latest.txt does not follow the "<version>" + "<sha256>  <file>" format
+
+on:
+  push:
+    paths:
+      - "update.json"
+      - "beta.json"
+      - "latest.txt"
+  pull_request:
+    paths:
+      - "update.json"
+      - "beta.json"
+      - "latest.txt"
+
+jobs:
+  validate-feed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate JSON syntax
+        run: |
+          set -euo pipefail
+          for f in update.json beta.json; do
+            if [ -f "$f" ]; then
+              echo "Checking $f ..."
+              python3 -m json.tool "$f" > /dev/null
+              echo "$f is valid JSON."
+            else
+              echo "$f not present — skipping (see beta policy in BETA-AND-MIRROR.md)."
+            fi
+          done
+
+      - name: Validate required fields
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, re, sys
+          from pathlib import Path
+
+          def check(path):
+              data = json.loads(Path(path).read_text(encoding="utf-8"))
+              errors = []
+              # Required fields.
+              for field in ("schemaVersion", "latestVersion", "sha256", "size"):
+                  if field not in data or data[field] in (None, ""):
+                      errors.append(f"{path}: missing or empty required field '{field}'")
+              # Download URL: apkUrl (or an equivalent downloadUrl/url field).
+              if not any(data.get(k) for k in ("apkUrl", "downloadUrl", "url")):
+                  errors.append(f"{path}: missing download URL (apkUrl / downloadUrl / url)")
+              # sha256 must be exactly 64 hex characters.
+              sha = str(data.get("sha256", ""))
+              if not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+                  errors.append(f"{path}: 'sha256' must be 64 hex characters, got {sha!r}")
+              # size must be a positive integer.
+              size = data.get("size")
+              if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+                  errors.append(f"{path}: 'size' must be an integer > 0, got {size!r}")
+              # latestVersion must look like a version (e.g. 1.20.2 or 1.20.3-beta.1).
+              version = str(data.get("latestVersion", ""))
+              if not re.fullmatch(r"v?\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", version):
+                  errors.append(f"{path}: 'latestVersion' does not look like a version, got {version!r}")
+              return errors
+
+          errors = []
+          for f in ("update.json", "beta.json"):
+              if Path(f).exists():
+                  errors += check(f)
+          if errors:
+              print("Feed validation failed:", file=sys.stderr)
+              for e in errors:
+                  print(f"  - {e}", file=sys.stderr)
+              sys.exit(1)
+          print("Required fields OK in all present feed files.")
+          PYEOF
+
+      - name: Beta must not be identical to stable
+        run: |
+          set -euo pipefail
+          if [ -f beta.json ] && [ -f update.json ]; then
+            if cmp -s beta.json update.json; then
+              echo "::error::beta.json is identical to update.json — the beta channel is dead/duplicated."
+              echo "Per BETA-AND-MIRROR.md the beta channel was removed: delete beta.json,"
+              echo "or point it at a genuinely different beta build (vX.Y.Z-beta.N)."
+              exit 1
+            fi
+            echo "beta.json differs from update.json — OK."
+          else
+            echo "beta.json absent (expected after beta removal) — OK."
+          fi
+
+      - name: Validate latest.txt format
+        run: |
+          set -euo pipefail
+          if [ ! -f latest.txt ]; then
+            echo "latest.txt not present in this repo — skipping."
+            exit 0
+          fi
+          # Line 1: version, e.g. 3.2.1 or v3.2.1 (optionally with -beta.N).
+          head -n 1 latest.txt | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' \
+            || { echo "::error::latest.txt line 1 must be a version (e.g. 3.2.1)"; cat latest.txt; exit 1; }
+          # Remaining lines: "<64 hex sha256>  <filename>", at least one.
+          tail -n +2 latest.txt | grep -Eq '^[0-9a-fA-F]{64}  .+' \
+            || { echo "::error::latest.txt must contain at least one '<sha256>  <file>' line"; cat latest.txt; exit 1; }
+          echo "latest.txt format OK."
+          cat latest.txt

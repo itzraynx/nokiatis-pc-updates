@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # ────────────────────────────────────────────────────────────────────────────
-#  Nokiatis MUC for Linux — the one-line installer
+#  Nokiatis MUC for Linux — the one-line installer (Sync v3)
 #
 #      curl -fsSL https://raw.githubusercontent.com/itzraynx/nokiatis-pc-updates/main/install.sh | bash
 #
@@ -19,9 +19,19 @@
 #  Re-run the same command later to upgrade to the newest release.
 #  Uninstall:  curl -fsSL https://raw.githubusercontent.com/itzraynx/nokiatis-pc-updates/main/install.sh | bash -s -- --uninstall
 #
+#  macOS / Windows: this script is Linux-only. Grab a build manually from
+#  https://github.com/itzraynx/nokiatis-pc-updates/releases
+#
 #  Overrides (rarely needed):
 #    NOKIATIS_PKG=deb|rpm|appimage   force a package flavour
 #    NOKIATIS_TEST_OS_RELEASE=<file> pretend /etc/os-release is <file> (tests)
+#    NOKIATIS_VERSION=<version>      pin to a version, e.g. 3.2.1 (see --pin)
+#    NOKIATIS_CHANNEL=stable|beta    default channel (see --channel)
+#
+#  Fail-open guarantee: an installer error never deletes or corrupts an
+#  existing install. Downloads go to a temp dir, the SHA-256 is verified
+#  BEFORE anything is installed, and the AppImage is swapped in with one
+#  atomic rename. A checksum failure aborts with no partial install.
 #
 #  Nokiatis MUC is a closed-source app by itzraynx & the Nokiatis team.
 #    This repository is its official update channel (binaries + checksums).
@@ -29,7 +39,9 @@
 #  Audio engine media_kit (libmpv) · Lyrics LRCLIB · Extraction NewPipe ·
 #  InnerTube fast path Limusic · UI fluent_ui — full credits at the end.
 # ────────────────────────────────────────────────────────────────────────────
-set -eu
+set -euo pipefail
+
+INSTALLER_VERSION="3.0.0"
 
 REPO="itzraynx/nokiatis-pc-updates"
 REPO_URL="https://github.com/$REPO"
@@ -42,23 +54,55 @@ green()  { printf '\033[1;32m==>\033[0m %s\n' "$1"; }
 yellow() { printf '\033[1;33m    -\033[0m %s\n' "$1"; }
 red()    { printf '\033[1;31mError:\033[0m %s\n' "$1" >&2; }
 
-fetch() { # fetch <url> <dest-file>  (progress bar when stderr is a terminal)
-  if command -v curl >/dev/null 2>&1; then
-    curl -fSL --retry 3 --connect-timeout 15 -o "$2" "$1"
-  elif command -v wget >/dev/null 2>&1; then
-    wget -q --tries=3 --timeout=30 -O "$2" "$1"
-  else
-    red "This installer needs curl or wget — install either one and retry."
-    exit 1
-  fi
+# fetch <url> <dest-file> — up to 3 attempts (progress bar when stderr is a terminal)
+fetch() {
+  local attempt=1
+  while [ "$attempt" -le 3 ]; do
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fSL --retry 3 --connect-timeout 15 -o "$2" "$1"; then
+        return 0
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -q --tries=3 --timeout=30 -O "$2" "$1"; then
+        return 0
+      fi
+    else
+      red "This installer needs curl or wget — install either one and retry."
+      return 1
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      yellow "Download attempt $attempt/3 failed — retrying in 2s…"
+      sleep 2
+    fi
+    attempt=$((attempt + 1))
+  done
+  red "Download failed after 3 attempts: $1"
+  red "Check your connection, or download manually: $DESKTOP_REPO/releases"
+  return 1
 }
 
-fetch_txt() { # fetch_txt <url> → stdout
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --connect-timeout 15 "$1"
-  else
-    wget -qO- --tries=3 --timeout=30 "$1"
-  fi
+# fetch_txt <url> → stdout, up to 3 attempts
+fetch_txt() {
+  local attempt=1
+  while [ "$attempt" -le 3 ]; do
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL --retry 3 --connect-timeout 15 "$1"; then
+        return 0
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -qO- --tries=3 --timeout=30 "$1"; then
+        return 0
+      fi
+    else
+      red "This installer needs curl or wget — install either one and retry."
+      return 1
+    fi
+    if [ "$attempt" -lt 3 ]; then
+      sleep 2
+    fi
+    attempt=$((attempt + 1))
+  done
+  return 1
 }
 
 SUDO=""
@@ -67,21 +111,82 @@ if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then
 fi
 
 usage() {
-  echo "Nokiatis MUC for Linux — official installer"
+  echo "Nokiatis MUC for Linux — official installer (v$INSTALLER_VERSION)"
   echo ""
-  echo "  install.sh            install (or upgrade) the latest release"
-  echo "  install.sh --uninstall  remove Nokiatis MUC"
-  echo "  install.sh --help       this help"
+  echo "Usage:"
+  echo "  install.sh                    install (or upgrade) the latest stable release"
+  echo "  install.sh --uninstall        remove Nokiatis MUC"
+  echo "  install.sh --help             this help"
+  echo "  install.sh --version          print the installer version and exit"
+  echo "  install.sh --channel beta     install the latest beta release"
+  echo "  install.sh --pin 3.2.1        install exactly version 3.2.1 (overrides --channel)"
+  echo "  install.sh --dry-run          show what would be installed, without changing anything"
   echo ""
   echo "One-liner:"
   echo "  curl -fsSL $SCRIPT_URL | bash"
+  echo ""
+  echo "Environment overrides:"
+  echo "  NOKIATIS_PKG=deb|rpm|appimage   force a package flavour"
+  echo "  NOKIATIS_VERSION=3.2.1          pin to a version (same as --pin)"
+  echo "  NOKIATIS_CHANNEL=stable|beta    default channel (same as --channel)"
+  echo "  NOKIATIS_TEST_OS_RELEASE=<file> pretend /etc/os-release is <file> (tests)"
+  echo ""
+  echo "macOS / Windows: this script is Linux-only — see $DESKTOP_REPO/releases"
   exit 0
 }
 
-case "${1:-}" in
-  --help|-h) usage ;;
+# ─── argument parsing ───────────────────────────────────────────────────────
+CHANNEL="${NOKIATIS_CHANNEL:-stable}"
+PIN="${NOKIATIS_VERSION:-}"
+DRY_RUN=0
+UNINSTALL=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --help|-h)
+      usage ;;
+    --version)
+      echo "nokiatis-muc install.sh $INSTALLER_VERSION"
+      exit 0 ;;
+    --uninstall)
+      UNINSTALL=1 ;;
+    --dry-run)
+      DRY_RUN=1 ;;
+    --channel)
+      if [ $# -lt 2 ]; then red "--channel needs a value: stable or beta."; exit 1; fi
+      CHANNEL="$2"; shift ;;
+    --channel=*)
+      CHANNEL="${1#--channel=}" ;;
+    --pin)
+      if [ $# -lt 2 ]; then red "--pin needs a version, e.g. --pin 3.2.1."; exit 1; fi
+      PIN="$2"; shift ;;
+    --pin=*)
+      PIN="${1#--pin=}" ;;
+    *)
+      red "Unknown option: $1"
+      red "Run with --help to see the supported options."
+      exit 1 ;;
+  esac
+  shift
+done
+
+case "$CHANNEL" in
+  stable|beta) ;;
+  *)
+    red "Invalid channel: $CHANNEL (must be stable or beta)."
+    exit 1 ;;
 esac
-[ "$(uname -s)" = "Linux" ] || { red "This installer is for Linux only."; exit 1; }
+
+# Normalise a pinned version: accept "3.2.1" or "v3.2.1".
+if [ -n "$PIN" ]; then
+  PIN="${PIN#v}"
+  if [ -z "$PIN" ]; then
+    red "Invalid pinned version (empty after stripping 'v')."
+    exit 1
+  fi
+fi
+
+[ "$(uname -s)" = "Linux" ] || { red "This installer is for Linux only."; red "macOS / Windows builds: $DESKTOP_REPO/releases"; exit 1; }
 
 # ─── CPU architecture ───────────────────────────────────────────────────────
 ARCH="$(uname -m)"
@@ -97,7 +202,7 @@ case "$ARCH" in
 esac
 
 # ─── uninstall mode ─────────────────────────────────────────────────────────
-if [ "${1:-}" = "--uninstall" ]; then
+if [ "$UNINSTALL" -eq 1 ]; then
   if command -v dpkg >/dev/null 2>&1 && dpkg -s nokiatis >/dev/null 2>&1; then
     if [ -n "$SUDO" ] || [ "$(id -u)" = "0" ]; then
       green "Removing the nokiatis package (apt)…"
@@ -201,7 +306,13 @@ BINDIR="$HOME/.local/bin"
 DEST="$BINDIR/Nokiatis-MUC.AppImage"
 STAMP_DIR="$HOME/.local/share/nokiatis-muc"
 
-# ─── resolve the newest release (version + SHA-256 straight from GitHub) ────
+# ─── resolve the release (version + SHA-256 straight from GitHub) ───────────
+# Manifest source:
+#   --pin <v>        → releases/download/v<v>/latest.txt (fallback: /<v>/latest.txt)
+#   --channel beta   → releases/latest/download/beta.txt (a distinct beta manifest;
+#                       if it is missing the installer aborts — it never
+#                       silently installs stable as "beta")
+#   default (stable) → releases/latest/download/latest.txt
 echo ""
 green "Nokiatis MUC for Linux — official installer"
 echo "    by itzraynx & the Nokiatis team · $REPO_URL"
@@ -210,17 +321,56 @@ case "$DISTRO_ID" in
 esac
 echo ""
 
-green "Resolving the latest release…"
-MANIFEST="$(fetch_txt "$DL_BASE/latest.txt")" || {
-  red "Could not reach GitHub (releases of $REPO)."
-  red "Check your connection, or download manually: $DESKTOP_REPO/releases"
-  exit 1
-}
+green "Resolving the release (channel: $CHANNEL${PIN:+, pinned to $PIN})…"
+MANIFEST=""
+MANIFEST_URL=""
+if [ -n "$PIN" ]; then
+  PIN_TAG="v$PIN"
+  if MANIFEST="$(fetch_txt "https://github.com/$REPO/releases/download/$PIN_TAG/latest.txt")"; then
+    MANIFEST_URL="https://github.com/$REPO/releases/download/$PIN_TAG/latest.txt"
+  elif MANIFEST="$(fetch_txt "https://github.com/$REPO/releases/download/$PIN/latest.txt")"; then
+    MANIFEST_URL="https://github.com/$REPO/releases/download/$PIN/latest.txt"
+  else
+    red "Could not find release $PIN (tried tags v$PIN and $PIN)."
+    red "Check the available releases: $DESKTOP_REPO/releases"
+    exit 1
+  fi
+  DL_BASE="https://github.com/$REPO/releases/download/$PIN_TAG"
+  # If the v-prefixed tag had no manifest, the bare tag is the download base.
+  if [ "$MANIFEST_URL" = "https://github.com/$REPO/releases/download/$PIN/latest.txt" ]; then
+    DL_BASE="https://github.com/$REPO/releases/download/$PIN"
+  fi
+elif [ "$CHANNEL" = "beta" ]; then
+  MANIFEST_URL="$DL_BASE/beta.txt"
+  MANIFEST="$(fetch_txt "$MANIFEST_URL")" || {
+    red "No beta release manifest found (beta.txt)."
+    red "The beta channel currently has no distinct beta build — nothing was installed."
+    red "Install stable instead: curl -fsSL $SCRIPT_URL | bash"
+    exit 1
+  }
+else
+  MANIFEST_URL="$DL_BASE/latest.txt"
+  MANIFEST="$(fetch_txt "$MANIFEST_URL")" || {
+    red "Could not reach GitHub (releases of $REPO)."
+    red "Check your connection, or download manually: $DESKTOP_REPO/releases"
+    exit 1
+  }
+fi
+
 VERSION="$(printf '%s\n' "$MANIFEST" | sed -n 1p)"
 SHA256="$(printf '%s\n' "$MANIFEST" | awk -v a="$ASSET" '$2==a {print $1; exit}')"
 if [ -z "$VERSION" ] || [ -z "$SHA256" ] || [ "${#SHA256}" != 64 ]; then
-  red "Unexpected release manifest — aborting (nothing was installed)."
+  red "Unexpected release manifest ($MANIFEST_URL) — aborting (nothing was installed)."
   exit 1
+fi
+# A pinned install must actually resolve to the pinned version.
+if [ -n "$PIN" ]; then
+  MANIFEST_VERSION="${VERSION#v}"
+  if [ "$MANIFEST_VERSION" != "$PIN" ]; then
+    red "Pinned version mismatch: asked for $PIN but the manifest says $VERSION."
+    red "Aborting (nothing was installed)."
+    exit 1
+  fi
 fi
 
 case "$FAMILY $PKG" in
@@ -230,7 +380,8 @@ case "$FAMILY $PKG" in
   "suse rpm")        green "$DISTRO_NAME ($ARCH) — .rpm package via zypper." ;;
   *)                 green "$DISTRO_NAME ($ARCH) — $PKG install." ;;
 esac
-green "Latest release: $VERSION ($ASSET)"
+green "Release: $VERSION ($ASSET, channel: $CHANNEL${PIN:+, pinned})"
+green "Manifest: $MANIFEST_URL"
 
 # Already newest? (AppImage keeps a small version stamp)
 if [ "$PKG" = "appimage" ] && [ -x "$DEST" ] \
@@ -240,16 +391,44 @@ if [ "$PKG" = "appimage" ] && [ -x "$DEST" ] \
   exit 0
 fi
 
+# ─── dry run: report the plan, change nothing ───────────────────────────────
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo ""
+  green "Dry run — nothing will be downloaded or installed."
+  echo "  Version:   $VERSION"
+  echo "  Channel:   $CHANNEL"
+  echo "  Distro:    $DISTRO_NAME ($FAMILY, $ARCH)"
+  echo "  Package:   $PKG ($ASSET)"
+  echo "  SHA-256:   $SHA256"
+  echo "  Download:  $DL_BASE/$ASSET"
+  if [ "$PKG" = "appimage" ]; then
+    echo "  Install:   $DEST (atomic rename, no root needed)"
+  elif [ "$PKG" = "deb" ]; then
+    echo "  Install:   apt install $ASSET (needs sudo)"
+  else
+    echo "  Install:   dnf/zypper install $ASSET (needs sudo)"
+  fi
+  exit 0
+fi
+
 # ─── download + verify ──────────────────────────────────────────────────────
+# Fail-open: everything below happens in a temp dir. The existing install
+# is never touched until the download's SHA-256 has been verified, and the
+# AppImage swap is a single atomic rename — a failure at any point leaves
+# the previous version intact.
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 green "Downloading…"
-fetch "$DL_BASE/$ASSET" "$TMP/$ASSET"
+fetch "$DL_BASE/$ASSET" "$TMP/$ASSET" || {
+  red "Download failed — aborting (nothing was installed, existing install untouched)."
+  exit 1
+}
 
 green "Verifying SHA-256…"
 printf '%s  %s\n' "$SHA256" "$ASSET" | (cd "$TMP" && sha256sum -c -) || {
-  red "Checksum mismatch — the download was corrupted. Aborted (nothing was installed)."
+  red "Checksum mismatch — the download was corrupted or tampered with."
+  red "Aborted: nothing was installed and your existing install was left untouched."
   red "Retry the command; if it keeps failing, report it: $REPO_URL/issues"
   exit 1
 }
@@ -308,8 +487,11 @@ install_rpm() {
 install_appimage() {
   green "Installing the AppImage to ~/.local/bin (no root needed)…"
   mkdir -p "$BINDIR"
-  cp "$TMP/$ASSET" "$DEST"
-  chmod 0755 "$DEST"
+  # Atomic swap: stage beside the destination, then rename. If anything
+  # fails before the rename, the previous AppImage is still in place.
+  cp "$TMP/$ASSET" "$DEST.tmp"
+  chmod 0755 "$DEST.tmp"
+  mv -f "$DEST.tmp" "$DEST"
 
   # Menu icon: pull the icon out of the AppImage itself. The bundled
   # .DirIcon and root nokiatis.png are symlinks into usr/share/icons —
@@ -340,7 +522,7 @@ install_appimage() {
   ensure_fuse2 || EXEC_LINE="Exec=env APPIMAGE_EXTRACT_AND_RUN=1 $DEST %u"
 
   mkdir -p "$HOME/.local/share/applications"
-  cat > "$HOME/.local/share/applications/$APP_ID.desktop" <<DESKTOP_ENTRY
+  cat > "$HOME/.local/share/applications/$APP_ID.desktop.tmp" <<DESKTOP_ENTRY
 [Desktop Entry]
 Name=Nokiatis MUC
 Comment=Desktop music player — YouTube Music, lossless audio, offline downloads
@@ -353,6 +535,8 @@ MimeType=x-scheme-handler/nokiatis;
 StartupWMClass=com.nokiatis.muc
 X-Nokiatis-Version=$VERSION
 DESKTOP_ENTRY
+  mv -f "$HOME/.local/share/applications/$APP_ID.desktop.tmp" \
+        "$HOME/.local/share/applications/$APP_ID.desktop"
 
   command -v update-desktop-database >/dev/null 2>&1 \
     && update-desktop-database "$HOME/.local/share/applications" >/dev/null 2>&1 || true

@@ -1,0 +1,61 @@
+name: Mirror check (nokiatis-linux)
+
+# Verifies that the legacy mirror repo nokiatis-linux still matches the
+# canonical update repo nokiatis-pc-updates after every publish.
+# No secrets needed — public raw.githubusercontent.com reads via curl only.
+# If this fails, do NOT announce the release: fix the mirror first
+# (re-run publish.sh), then re-run this workflow.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily, 06:00 UTC — catches a mirror drift even if publish.sh
+    # was run by hand and nobody re-ran the check.
+    - cron: "0 6 * * *"
+
+jobs:
+  mirror-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch latest.txt from both repos
+        run: |
+          set -euo pipefail
+          CANONICAL="https://raw.githubusercontent.com/itzraynx/nokiatis-pc-updates/main/latest.txt"
+          MIRROR="https://raw.githubusercontent.com/itzraynx/nokiatis-linux/main/latest.txt"
+          curl -fsSL --retry 3 --connect-timeout 15 -o canonical-latest.txt "$CANONICAL"
+          curl -fsSL --retry 3 --connect-timeout 15 -o mirror-latest.txt "$MIRROR"
+          echo "--- canonical (nokiatis-pc-updates) ---"
+          cat canonical-latest.txt
+          echo "--- mirror (nokiatis-linux) ---"
+          cat mirror-latest.txt
+
+      - name: Compare versions and hashes
+        run: |
+          set -euo pipefail
+          if ! cmp -s canonical-latest.txt mirror-latest.txt; then
+            echo "::error::Mirror drift: nokiatis-linux/latest.txt differs from nokiatis-pc-updates/latest.txt"
+            diff -u canonical-latest.txt mirror-latest.txt || true
+            echo "Fix: re-run publish.sh in nokiatis-pc-updates, then re-run this workflow."
+            exit 1
+          fi
+          echo "latest.txt matches between canonical repo and mirror."
+
+      - name: Check SHA256SUMS present in both repos
+        run: |
+          set -euo pipefail
+          for repo in nokiatis-pc-updates nokiatis-linux; do
+            url="https://raw.githubusercontent.com/itzraynx/$repo/main/SHA256SUMS"
+            echo "Checking $url ..."
+            curl -fsSL --retry 3 --connect-timeout 15 -o "$repo-SHA256SUMS" "$url"
+            test -s "$repo-SHA256SUMS" || { echo "::error::SHA256SUMS is empty or missing in $repo"; exit 1; }
+            # Every line must be "<64 hex chars>  <filename>".
+            grep -Eq '^[0-9a-fA-F]{64}  .+' "$repo-SHA256SUMS" \
+              || { echo "::error::SHA256SUMS in $repo has no valid '<sha256>  <file>' line"; exit 1; }
+            echo "SHA256SUMS OK in $repo ($(wc -l < "$repo-SHA256SUMS") entries)."
+          done
+          if ! cmp -s nokiatis-pc-updates-SHA256SUMS nokiatis-linux-SHA256SUMS; then
+            echo "::error::SHA256SUMS differs between canonical repo and mirror"
+            diff -u nokiatis-pc-updates-SHA256SUMS nokiatis-linux-SHA256SUMS || true
+            exit 1
+          fi
+          echo "SHA256SUMS matches between canonical repo and mirror."
